@@ -25,6 +25,9 @@ export class WaitTracker {
 
 	mainTimer: NodeJS.Timeout;
 
+	/** Cached DB server time. Refreshed every 60s; intermediate values are interpolated. */
+	private serverTimeCache: { serverTime: Date; localTimeAtFetch: number } | null = null;
+
 	constructor(
 		private readonly logger: Logger,
 		private readonly executionRepository: ExecutionRepository,
@@ -46,20 +49,49 @@ export class WaitTracker {
 
 	@OnLeaderTakeover()
 	private startTracking() {
-		// Poll every 60 seconds a list of upcoming executions
 		this.mainTimer = setInterval(() => {
 			void this.getWaitingExecutions();
-		}, 60000);
+		}, 5000);
 
 		void this.getWaitingExecutions();
 
 		this.logger.debug('Started tracking waiting executions');
 	}
 
+	/**
+	 * Returns an approximation of the DB server's current time.
+	 * Fetches from the DB at most once every 60s and approximates intermediate
+	 * values by adding elapsed local wall-clock time since the last fetch.
+	 *
+	 * The clock skew warning reflects the skew at the last cache refresh rather
+	 * than live skew — intentional, to detect structural drift (e.g. broken NTP)
+	 * rather than transient noise.
+	 */
+	private async getApproximateServerTime(): Promise<Date> {
+		const nowMs = Date.now();
+		if (this.serverTimeCache !== null && nowMs - this.serverTimeCache.localTimeAtFetch < 60_000) {
+			const elapsed = nowMs - this.serverTimeCache.localTimeAtFetch;
+			return new Date(this.serverTimeCache.serverTime.getTime() + elapsed);
+		}
+		const serverTime = await this.executionRepository.getServerTime();
+		this.serverTimeCache = { serverTime, localTimeAtFetch: nowMs };
+		return serverTime;
+	}
+
 	async getWaitingExecutions() {
 		this.logger.debug('Querying database for waiting executions');
 
-		const executions = await this.executionRepository.getWaitingExecutions();
+		const [executions, serverTime] = await Promise.all([
+			this.executionRepository.getWaitingExecutions(),
+			this.getApproximateServerTime(),
+		]);
+
+		const skewMs = serverTime.getTime() - Date.now();
+		if (Math.abs(skewMs) > 2000) {
+			this.logger.warn(
+				`Clock skew detected: this instance is ${Math.abs(skewMs)}ms ${skewMs > 0 ? 'behind' : 'ahead of'} the database server`,
+			);
+		}
 
 		if (executions.length === 0) {
 			return;
@@ -70,19 +102,21 @@ export class WaitTracker {
 			`Found ${executions.length} executions. Setting timer for IDs: ${executionIds}`,
 		);
 
-		// Add timers for each waiting execution that they get started at the correct time
-
 		for (const execution of executions) {
 			const executionId = execution.id;
-			if (this.waitingExecutions[executionId] === undefined) {
-				const triggerTime = execution.waitTill!.getTime() - new Date().getTime();
-				this.waitingExecutions[executionId] = {
-					executionId,
-					timer: setTimeout(() => {
+			if (this.waitingExecutions[executionId] !== undefined) continue;
+			if (execution.waitTill === null) continue; // row without a waitTill should never be returned, skip defensively
+
+			const triggerTime = execution.waitTill.getTime() - serverTime.getTime();
+			this.waitingExecutions[executionId] = {
+				executionId,
+				timer: setTimeout(
+					() => {
 						void this.startExecution(executionId);
-					}, triggerTime),
-				};
-			}
+					},
+					Math.max(triggerTime, 0),
+				),
+			};
 		}
 	}
 
@@ -98,7 +132,6 @@ export class WaitTracker {
 		this.logger.debug(`Resuming execution ${executionId}`, { executionId });
 		delete this.waitingExecutions[executionId];
 
-		// Get the data to execute
 		const fullExecutionData = await this.executionRepository.findSingleExecution(executionId, {
 			includeData: true,
 			unflattenData: true,
@@ -127,7 +160,6 @@ export class WaitTracker {
 			startedAt: fullExecutionData.startedAt,
 		};
 
-		// Start the execution again
 		try {
 			await this.workflowRunner.run(data, false, false, executionId);
 		} catch (error) {
@@ -140,13 +172,11 @@ export class WaitTracker {
 				);
 				return;
 			}
-			// Rethrow any other errors
 			throw error;
 		}
 
 		const { parentExecution } = fullExecutionData.data;
 		if (shouldRestartParentExecution(parentExecution)) {
-			// on child execution completion, resume parent execution
 			void this.activeExecutions
 				.getPostExecutePromise(executionId)
 				.then(async (subworkflowResults) => {
@@ -175,6 +205,7 @@ export class WaitTracker {
 		Object.keys(this.waitingExecutions).forEach((executionId) => {
 			clearTimeout(this.waitingExecutions[executionId].timer);
 		});
+		this.serverTimeCache = null;
 
 		this.logger.debug('Stopped tracking waiting executions');
 	}
