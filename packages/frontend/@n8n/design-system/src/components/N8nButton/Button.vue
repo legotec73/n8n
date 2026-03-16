@@ -94,6 +94,7 @@ const handleClick = (event: MouseEvent) => {
 		:disabled="componentTag === 'button' ? isDisabled || undefined : undefined"
 		:aria-disabled="isDisabled || undefined"
 		:aria-busy="loading || undefined"
+		:data-icon-only="iconOnly || undefined"
 		:tabindex="componentTag === 'a' && isDisabled ? -1 : undefined"
 		:class="classes"
 		aria-live="polite"
@@ -104,10 +105,14 @@ const handleClick = (event: MouseEvent) => {
 				<div :class="[$style['loading-spinner'], 'n8n-spinner']">
 					<N8nIcon icon="loader" :size="computedIconSize" transform-origin="center" />
 				</div>
+				<template v-if="!iconOnly">
+					<span v-if="label">{{ label }}</span>
+					<slot v-else />
+				</template>
 			</div>
 		</Transition>
 
-		<div :class="$style['button-inner']">
+		<div :class="$style['button-inner']" :aria-hidden="loading || undefined">
 			<slot name="icon">
 				<N8nIcon v-if="icon && !loading" :icon="icon" :size="computedIconSize" />
 			</slot>
@@ -390,6 +395,8 @@ const handleClick = (event: MouseEvent) => {
 	&.iconOnly {
 		width: var(--button--height);
 		padding: 0;
+		justify-content: center;
+		align-items: center;
 
 		> * {
 			width: var(--button--height);
@@ -402,6 +409,7 @@ const handleClick = (event: MouseEvent) => {
 	display: flex;
 	align-items: center;
 	justify-content: center;
+	gap: var(--spacing--2xs);
 }
 
 .button-inner {
