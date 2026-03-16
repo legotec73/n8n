@@ -25,22 +25,72 @@ export class CsvParserService {
 		this.uploadDir = this.globalConfig.dataTable.uploadDir;
 	}
 
-	private processRowWithoutHeaders(
-		row: string[],
-		columnNames: string[],
-	): { rowObject: Record<string, string>; columnNames: string[] } {
-		let updatedColumnNames = columnNames;
-		if (updatedColumnNames.length === 0) {
-			updatedColumnNames = row.map((_, index) => `${this.DEFAULT_COLUMN_PREFIX}${index + 1}`);
-		}
+	private generateColumnNames(columnCount: number): string[] {
+		return Array.from({ length: columnCount }, (_, i) => `${this.DEFAULT_COLUMN_PREFIX}${i + 1}`);
+	}
+
+	private mapValuesToColumns(row: string[], columnNames: string[]): Record<string, string> {
 		const rowObject: Record<string, string> = {};
 		row.forEach((value, index) => {
-			rowObject[updatedColumnNames[index]] = value;
+			rowObject[columnNames[index]] = value;
 		});
-		return { rowObject, columnNames: updatedColumnNames };
+		return rowObject;
 	}
 
 	private readonly TYPE_INFERENCE_SAMPLE_SIZE = 100;
+
+	private createParserOptions(hasHeaders: boolean, onColumnNames: (names: string[]) => void) {
+		return {
+			columns: hasHeaders
+				? (header: string[]) => {
+						const trimmed = header.map((h) => h.trim());
+						onColumnNames(trimmed);
+						return trimmed;
+					}
+				: (false as const),
+			skip_empty_lines: true,
+			bom: true,
+		};
+	}
+
+	private normalizeRow(
+		row: Record<string, string> | string[],
+		hasHeaders: boolean,
+		columnNames: string[],
+	): Record<string, string> | null {
+		if (!hasHeaders && Array.isArray(row)) {
+			return this.mapValuesToColumns(row, columnNames);
+		} else if (!Array.isArray(row)) {
+			return row;
+		}
+		return null;
+	}
+
+	private collectTypeSamples(
+		rowObject: Record<string, string>,
+		columnNames: string[],
+		firstNonEmptyValues: Map<string, string>,
+	) {
+		for (const colName of columnNames) {
+			if (!firstNonEmptyValues.has(colName)) {
+				const value = rowObject[colName];
+				if (value?.trim()) {
+					firstNonEmptyValues.set(colName, value);
+				}
+			}
+		}
+	}
+
+	private buildColumnMetadata(columnNames: string[], firstNonEmptyValues: Map<string, string>) {
+		return columnNames.map((columnName) => {
+			const detectedType = this.inferColumnType(firstNonEmptyValues.get(columnName));
+			return {
+				name: columnName,
+				type: detectedType,
+				compatibleTypes: this.getCompatibleTypes(detectedType),
+			};
+		});
+	}
 
 	/**
 	 * Parses a CSV file and returns metadata including row count, column count, and inferred column types.
@@ -53,59 +103,27 @@ export class CsvParserService {
 		const firstNonEmptyValues = new Map<string, string>();
 
 		return await new Promise((resolve, reject) => {
-			const parser = parse({
-				columns: hasHeaders
-					? (header: string[]) => {
-							columnNames = header;
-							return header;
-						}
-					: false,
-				skip_empty_lines: true,
-			})
+			const parser = parse(
+				this.createParserOptions(hasHeaders, (names) => {
+					columnNames = names;
+				}),
+			)
 				.on('data', (row: Record<string, string> | string[]) => {
 					rowCount++;
-
-					let rowObject: Record<string, string>;
-					if (!hasHeaders && Array.isArray(row)) {
-						const processed = this.processRowWithoutHeaders(row, columnNames);
-						columnNames = processed.columnNames;
-						rowObject = processed.rowObject;
-					} else if (!Array.isArray(row)) {
-						rowObject = row;
-					} else {
-						return;
+					// When there are no headers, generate column names from the first row
+					if (!hasHeaders && Array.isArray(row) && columnNames.length === 0) {
+						columnNames = this.generateColumnNames(row.length);
 					}
+					const rowObject = this.normalizeRow(row, hasHeaders, columnNames);
+					if (!rowObject) return;
 
-					// Collect first non-empty value per column (sample up to N rows).
-					// `columnNames` is already populated by the `columns` header callback (which fires
-					// before any `data` events) when hasHeaders=true, or built incrementally by
-					// processRowWithoutHeaders on the first row otherwise.
 					if (rowCount <= this.TYPE_INFERENCE_SAMPLE_SIZE) {
-						for (const colName of columnNames) {
-							if (!firstNonEmptyValues.has(colName)) {
-								const value = rowObject[colName];
-								if (value?.trim()) {
-									firstNonEmptyValues.set(colName, value);
-								}
-							}
-						}
+						this.collectTypeSamples(rowObject, columnNames, firstNonEmptyValues);
 					}
 				})
 				.on('end', () => {
-					const columns = columnNames.map((columnName) => {
-						const detectedType = this.inferColumnType(firstNonEmptyValues.get(columnName));
-						return {
-							name: columnName,
-							type: detectedType,
-							compatibleTypes: this.getCompatibleTypes(detectedType),
-						};
-					});
-
-					resolve({
-						rowCount,
-						columnCount: columns.length,
-						columns,
-					});
+					const columns = this.buildColumnMetadata(columnNames, firstNonEmptyValues);
+					resolve({ rowCount, columnCount: columns.length, columns });
 				})
 				.on('error', reject);
 
@@ -121,26 +139,66 @@ export class CsvParserService {
 		hasHeaders: boolean = true,
 	): Promise<Array<Record<string, string>>> {
 		const filePath = safeJoinPath(this.uploadDir, fileId);
-
 		const rows: Array<Record<string, string>> = [];
 		let columnNames: string[] = [];
 
 		return await new Promise((resolve, reject) => {
-			const parser = parse({
-				columns: hasHeaders ? true : false,
-				skip_empty_lines: true,
-			})
+			const parser = parse(
+				this.createParserOptions(hasHeaders, (names) => {
+					columnNames = names;
+				}),
+			)
 				.on('data', (row: Record<string, string> | string[]) => {
-					if (!hasHeaders && Array.isArray(row)) {
-						const processed = this.processRowWithoutHeaders(row, columnNames);
-						columnNames = processed.columnNames;
-						rows.push(processed.rowObject);
-					} else if (!Array.isArray(row)) {
-						rows.push(row);
+					// When there are no headers, generate column names from the first row
+					if (!hasHeaders && Array.isArray(row) && columnNames.length === 0) {
+						columnNames = this.generateColumnNames(row.length);
 					}
+					const rowObject = this.normalizeRow(row, hasHeaders, columnNames);
+					if (!rowObject) return;
+					rows.push(rowObject);
 				})
 				.on('end', () => {
 					resolve(rows);
+				})
+				.on('error', reject);
+
+			createReadStream(filePath).on('error', reject).pipe(parser);
+		});
+	}
+
+	/**
+	 * Parses a CSV file in a single pass, returning column names and all rows.
+	 * Skips type inference since callers only need column names for matching.
+	 */
+	async parseFileWithData(
+		fileId: string,
+		hasHeaders: boolean = true,
+	): Promise<{ metadata: CsvMetadata; rows: Array<Record<string, string>> }> {
+		const filePath = safeJoinPath(this.uploadDir, fileId);
+		let columnNames: string[] = [];
+		const rows: Array<Record<string, string>> = [];
+
+		return await new Promise((resolve, reject) => {
+			const parser = parse(
+				this.createParserOptions(hasHeaders, (names) => {
+					columnNames = names;
+				}),
+			)
+				.on('data', (row: Record<string, string> | string[]) => {
+					// When there are no headers, generate column names from the first row
+					if (!hasHeaders && Array.isArray(row) && columnNames.length === 0) {
+						columnNames = this.generateColumnNames(row.length);
+					}
+					const rowObject = this.normalizeRow(row, hasHeaders, columnNames);
+					if (!rowObject) return;
+					rows.push(rowObject);
+				})
+				.on('end', () => {
+					const columns = columnNames.map((name) => ({ name, type: 'string' as const }));
+					resolve({
+						metadata: { rowCount: rows.length, columnCount: columns.length, columns },
+						rows,
+					});
 				})
 				.on('error', reject);
 
